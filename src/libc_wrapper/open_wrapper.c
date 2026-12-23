@@ -29,9 +29,11 @@
 static char g_bundle_root[512] = "/sdcard/Android/data/com.oceanhorn2.port/files";
 static pthread_mutex_t g_pak_io_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* Optional fact-driven memory trace: off unless <bundle_root>/.oh2_vmem_log exists.
- * Emits to logcat tag OH2_VMEM AND appends to <bundle_root>/oh2_vmem_events.log
- * (capped at 8 MiB) so the pre-crash evidence survives logcat ring-buffer rotation. */
+/* Optional fact-driven memory trace: OFF unless <bundle_root>/.oh2_vmem_log exists.
+ * When enabled, emits to logcat tag OH2_VMEM AND appends to
+ * <bundle_root>/oh2_vmem_events.log (capped at 32 MiB) so pre-crash evidence
+ * survives logcat ring-buffer rotation. The allocation tracking ring itself
+ * stays always on (O(1) hash index, no disk I/O) for the crash owner lookup. */
 static int g_vmem_log_enabled = 0;
 static int g_vmem_logcat_enabled = 0;
 static uint32_t g_recover_count = 0;
@@ -39,16 +41,85 @@ static int g_vmem_file_fd = -1;
 static size_t g_vmem_file_bytes = 0;
 static uint32_t g_vmem_log_count = 0;
 static pthread_mutex_t g_vmem_lock = PTHREAD_MUTEX_INITIALIZER;
-#define OH2_VMEM_TRACK_MAX 32768
-#define OH2_VMEM_LOG_MAX   300000
-#define OH2_VMEM_FILE_MAX  (32ULL * 1024 * 1024)
+#define OH2_VMEM_TRACK_MAX  32768
+#define OH2_VMEM_INDEX_SIZE 65536 /* power of 2, keeps load factor <= 0.5 */
+#define OH2_VMEM_LOG_MAX    300000
+#define OH2_VMEM_FILE_MAX   (32ULL * 1024 * 1024)
 typedef struct {
     uintptr_t ptr;
     size_t    len;
     char      kind[12];
 } Oh2VmemTrack;
+typedef struct {
+    uintptr_t ptr;
+    uint32_t  slot; /* 0=empty, 1=tombstone, >=2 => ring index = slot-2 */
+} Oh2VmemIndex;
 static Oh2VmemTrack g_vmem_track[OH2_VMEM_TRACK_MAX];
+static Oh2VmemIndex g_vmem_index[OH2_VMEM_INDEX_SIZE];
 static uint32_t g_vmem_track_pos = 0;
+
+/* Must be called with g_vmem_lock held. */
+static uint32_t vmem_hash_ptr(uintptr_t p) {
+    uint64_t x = (uint64_t)p;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return (uint32_t)x & (OH2_VMEM_INDEX_SIZE - 1U);
+}
+
+/* Must be called with g_vmem_lock held. Returns ring index or -1. */
+static int vmem_index_find_locked(uintptr_t p) {
+    if (!p) return -1;
+    uint32_t i = vmem_hash_ptr(p);
+    for (uint32_t n = 0; n < OH2_VMEM_INDEX_SIZE; ++n) {
+        Oh2VmemIndex *e = &g_vmem_index[i];
+        if (e->slot == 0) return -1;
+        if (e->slot >= 2 && e->ptr == p) return (int)(e->slot - 2U);
+        i = (i + 1U) & (OH2_VMEM_INDEX_SIZE - 1U);
+    }
+    return -1;
+}
+
+/* Must be called with g_vmem_lock held. */
+static void vmem_index_remove_locked(uintptr_t p, uint32_t ring_idx) {
+    if (!p) return;
+    uint32_t i = vmem_hash_ptr(p);
+    for (uint32_t n = 0; n < OH2_VMEM_INDEX_SIZE; ++n) {
+        Oh2VmemIndex *e = &g_vmem_index[i];
+        if (e->slot == 0) return;
+        if (e->slot == ring_idx + 2U && e->ptr == p) {
+            e->ptr = 0;
+            e->slot = 1; /* tombstone: keep probe chains intact */
+            return;
+        }
+        i = (i + 1U) & (OH2_VMEM_INDEX_SIZE - 1U);
+    }
+}
+
+/* Must be called with g_vmem_lock held. */
+static void vmem_index_put_locked(uintptr_t p, uint32_t ring_idx) {
+    if (!p) return;
+    uint32_t i = vmem_hash_ptr(p);
+    uint32_t tomb = UINT32_MAX;
+    for (uint32_t n = 0; n < OH2_VMEM_INDEX_SIZE; ++n) {
+        Oh2VmemIndex *e = &g_vmem_index[i];
+        if (e->slot == 0) {
+            Oh2VmemIndex *dst = (tomb != UINT32_MAX) ? &g_vmem_index[tomb] : e;
+            dst->ptr = p;
+            dst->slot = ring_idx + 2U;
+            return;
+        }
+        if (e->slot == 1) {
+            if (tomb == UINT32_MAX) tomb = i;
+        } else if (e->ptr == p) {
+            e->slot = ring_idx + 2U;
+            return;
+        }
+        i = (i + 1U) & (OH2_VMEM_INDEX_SIZE - 1U);
+    }
+}
 
 int oh2_vmem_log_enabled(void) {
     return __atomic_load_n(&g_vmem_log_enabled, __ATOMIC_RELAXED);
@@ -93,15 +164,13 @@ int oh2_vmem_lookup(const void *ptr, size_t *out_len, char *out_kind, size_t out
     if (!ptr) return 0;
     uintptr_t p = (uintptr_t)ptr;
     pthread_mutex_lock(&g_vmem_lock);
+    int idx = vmem_index_find_locked(p);
     int found = 0;
-    for (uint32_t i = 0; i < OH2_VMEM_TRACK_MAX; ++i) {
-        Oh2VmemTrack *t = &g_vmem_track[i];
-        if (t->ptr == p && t->ptr != 0) {
-            if (out_len) *out_len = t->len;
-            if (out_kind && out_kind_sz) snprintf(out_kind, out_kind_sz, "%s", t->kind);
-            found = 1;
-            break;
-        }
+    if (idx >= 0) {
+        Oh2VmemTrack *t = &g_vmem_track[idx];
+        if (out_len) *out_len = t->len;
+        if (out_kind && out_kind_sz) snprintf(out_kind, out_kind_sz, "%s", t->kind);
+        found = 1;
     }
     pthread_mutex_unlock(&g_vmem_lock);
     return found;
@@ -109,53 +178,42 @@ int oh2_vmem_lookup(const void *ptr, size_t *out_len, char *out_kind, size_t out
 
 void oh2_vmem_log(const char *kind, const void *ptr, size_t len) {
     if (!ptr || !kind) return;
-    /* The allocation ring is maintained ALWAYS (low overhead, no disk I/O) so
-     * the always-on crash logger can identify the owner of a faulting pointer
+    /* The allocation ring is maintained ALWAYS (O(1) hash lookup, no disk I/O)
+     * so the always-on crash logger can identify the owner of a faulting pointer
      * even when the verbose .oh2_vmem_log trace is off. */
     int verbose = __atomic_load_n(&g_vmem_log_enabled, __ATOMIC_RELAXED);
     uintptr_t p = (uintptr_t)ptr;
     char line[300];
+    int free_kind = (strcmp(kind, "FREE") == 0);
+    int vmfree_kind = (strcmp(kind, "VMFREE") == 0);
     pthread_mutex_lock(&g_vmem_lock);
-    if (strcmp(kind, "FREE") == 0) {
-        int tracked = 0;
-        char was[64] = "";
-        for (uint32_t i = 0; i < OH2_VMEM_TRACK_MAX; ++i) {
-            Oh2VmemTrack *t = &g_vmem_track[i];
-            if (t->ptr == p && t->ptr != 0) {
-                tracked = 1;
-                if (verbose) snprintf(was, sizeof(was), " (was %s 0x%zx)", t->kind, t->len);
-                memset(t, 0, sizeof(*t));
-                break;
+    if (free_kind || vmfree_kind) {
+        int idx = vmem_index_find_locked(p);
+        if (idx >= 0) {
+            Oh2VmemTrack *t = &g_vmem_track[idx];
+            if (verbose && free_kind) {
+                snprintf(line, sizeof(line), "FREE ptr=%p (was %s 0x%zx)", ptr, t->kind, t->len);
+            } else if (verbose) {
+                snprintf(line, sizeof(line), "VMFREE ptr=%p len=0x%zx", ptr, len);
             }
-        }
-        /* Only log frees of tracked (>=256B) allocations: untracked small
-         * objects are ~1000x more numerous and would flush the rolling window. */
-        if (verbose && tracked) {
-            snprintf(line, sizeof(line), "FREE ptr=%p%s", ptr, was);
-            vmem_emit_locked(line);
+            vmem_index_remove_locked(p, (uint32_t)idx);
+            memset(t, 0, sizeof(*t));
+            if (verbose) vmem_emit_locked(line);
         }
         pthread_mutex_unlock(&g_vmem_lock);
-        if (verbose && tracked && (p & 0xf) != 0) {
+        if (verbose && free_kind && (p & 0xf) != 0) {
             oh2_vmem_note("ALIGN_BAD FREE ptr=%p mod16=%zu", ptr, (size_t)(p & 0xf));
         }
         return;
     }
-    if (strcmp(kind, "VMFREE") == 0) {
-        if (verbose) {
-            snprintf(line, sizeof(line), "VMFREE ptr=%p len=0x%zx", ptr, len);
-            vmem_emit_locked(line);
-        }
-        for (uint32_t i = 0; i < OH2_VMEM_TRACK_MAX; ++i) {
-            if (g_vmem_track[i].ptr == p) memset(&g_vmem_track[i], 0, sizeof(g_vmem_track[i]));
-        }
-        pthread_mutex_unlock(&g_vmem_lock);
-        return;
-    }
-    Oh2VmemTrack *slot = &g_vmem_track[g_vmem_track_pos];
-    g_vmem_track_pos = (g_vmem_track_pos + 1) % OH2_VMEM_TRACK_MAX;
+    uint32_t idx = g_vmem_track_pos;
+    g_vmem_track_pos = (idx + 1U) % OH2_VMEM_TRACK_MAX;
+    Oh2VmemTrack *slot = &g_vmem_track[idx];
+    if (slot->ptr) vmem_index_remove_locked(slot->ptr, idx);
     slot->ptr = p;
     slot->len = len;
     snprintf(slot->kind, sizeof(slot->kind), "%s", kind);
+    vmem_index_put_locked(p, idx);
     if (verbose) {
         snprintf(line, sizeof(line), "%s ptr=%p len=0x%zx", kind, ptr, len);
         vmem_emit_locked(line);
@@ -764,23 +822,26 @@ void oh2_libc_wrapper_set_bundle_root(const char *root) {
     oh2_release_webview_reservation();
     oh2_install_crash_logger();
 
-    /* Always-on low-overhead memory event file: no trigger file or rebuild needed.
-     * Logcat output stays opt-in via .oh2_vmem_log to avoid flooding the ring buffer. */
-    char events_path[600];
-    snprintf(events_path, sizeof(events_path), "%s/oh2_vmem_events.log", g_bundle_root);
-    g_vmem_file_fd = open(events_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
-    __atomic_store_n(&g_vmem_log_enabled, g_vmem_file_fd >= 0 ? 1 : 0, __ATOMIC_RELAXED);
-
+    /* Per-event memory logging is opt-in via <bundle_root>/.oh2_vmem_log (no
+     * rebuild needed): verbose file+logcat trace is only opened when the trigger
+     * exists. The crash fact logger and O(1) allocation ring stay always on. */
     char trigger[600];
     snprintf(trigger, sizeof(trigger), "%s/.oh2_vmem_log", g_bundle_root);
     FILE *fp = fopen(trigger, "rb");
-    if (fp) {
-        fclose(fp);
-        __atomic_store_n(&g_vmem_logcat_enabled, 1, __ATOMIC_RELAXED);
+    int want_events = (fp != NULL);
+    if (fp) fclose(fp);
+
+    char events_path[600];
+    snprintf(events_path, sizeof(events_path), "%s/oh2_vmem_events.log", g_bundle_root);
+    if (want_events) {
+        g_vmem_file_fd = open(events_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
     }
+    __atomic_store_n(&g_vmem_log_enabled, g_vmem_file_fd >= 0 ? 1 : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_vmem_logcat_enabled, want_events ? 1 : 0, __ATOMIC_RELAXED);
     __android_log_print(ANDROID_LOG_INFO, "OH2_INIT",
-                        "memory event file=%s fd=%d logcat=%d", events_path, g_vmem_file_fd,
-                        __atomic_load_n(&g_vmem_logcat_enabled, __ATOMIC_RELAXED));
+                        "memory events=%s file=%s fd=%d",
+                        want_events ? "verbose" : "off (crash log always on)",
+                        events_path, g_vmem_file_fd);
 }
 
 const char *oh2_libc_wrapper_get_bundle_root(void) {
